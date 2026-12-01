@@ -167,15 +167,13 @@ jobs:
             }
 
 
-  # Lints the title and body with Vale and the ProseStyle and PullRequestStyle
-  # packages, with the same levels in every repository: a repository's own
-  # .vale.ini never applies here, and no repository overrides a level until
-  # the check moves to hakkiri (operator, 2026-11-11). The check run "PR prose
-  # findings" lists every alert: it fails on an error, is neutral on warnings
-  # and suggestions, and passes on none. This job fails on an error only.
+  # Lints the title and body with hakkiri and the ProseStyle and
+  # PullRequestStyle packages. The check run "PR prose findings" lists every
+  # alert: it fails on an error, is neutral on warnings and suggestions, and
+  # passes on none. This job fails on an error only.
   prose:
     name: PR prose
-    # The same runner as the template check: Vale and a few API calls.
+    # The same runner as the template check: hakkiri and a few API calls.
     runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
@@ -184,25 +182,25 @@ jobs:
       # The "PR prose findings" check run.
       checks: write
     env:
-      VALE_VERSION: 3.26.0
-      # vale_3.26.0_checksums.txt, Linux_64-bit.
-      VALE_SHA256: 22aa69a556558e4a9dfc63c17030777383d8d3c48dcdfad655fa98e839d666ed
-      PACKAGES: >-
-        https://github.com/victor-software-house/prose-style/releases/download/v0.0.14/ProseStyle.zip,
-        https://github.com/victor-software-house/prose-style/releases/download/v0.0.15/PullRequestStyle.zip
+      HAKKIRI_VERSION: 0.1.3
+      # hakkiri_0.1.3_linux_x64.tar.gz release digest.
+      HAKKIRI_SHA256: d2b804cec4123539e132b353c434cab674c3df02dea115817c107f1bae98f1be
+      PROSE_STYLE_TAG: v0.0.21
+      PROSE_STYLE_SHA256: dd25b21c9cd134a6a1aaacdd41823b01430d1649f9ecfc89e39b393be4d7bc48
+      PULL_REQUEST_STYLE_SHA256: f84fc6341789e9ad2b4decc25bd26891ba0ef5e7d15d50ea5223f626a58ed037
     steps:
       # A merge group carries no title or body, and an app's text is generated.
       - name: Skip a merge group or an app
         id: scope
         if: github.event_name == 'pull_request' && github.event.pull_request.user.type != 'Bot'
         run: echo "lint=true" >> "$GITHUB_OUTPUT"
-      - name: Install Vale
+      - name: Install hakkiri
         if: steps.scope.outputs.lint
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/vale.tar.gz" \
-            "https://github.com/vale-cli/vale/releases/download/v${VALE_VERSION}/vale_${VALE_VERSION}_Linux_64-bit.tar.gz"
-          echo "${VALE_SHA256}  $RUNNER_TEMP/vale.tar.gz" | sha256sum --check --quiet -
-          tar -xzf "$RUNNER_TEMP/vale.tar.gz" -C "$RUNNER_TEMP" vale
+          curl -fsSL -o "$RUNNER_TEMP/hakkiri.tar.gz" \
+            "https://github.com/victor-software-house/hakkiri/releases/download/v${HAKKIRI_VERSION}/hakkiri_${HAKKIRI_VERSION}_linux_x64.tar.gz"
+          echo "${HAKKIRI_SHA256}  $RUNNER_TEMP/hakkiri.tar.gz" | sha256sum --check --quiet -
+          tar -xzf "$RUNNER_TEMP/hakkiri.tar.gz" -C "$RUNNER_TEMP" hakkiri
       - name: Check the title and body
         if: steps.scope.outputs.lint
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -212,7 +210,7 @@ jobs:
             const path = require('path');
             const { owner, repo } = context.repo;
             const dir = path.join(process.env.RUNNER_TEMP, 'prose');
-            fs.mkdirSync(dir, { recursive: true });
+            fs.mkdirSync(path.join(dir, '.ctl'), { recursive: true });
 
             // Read through the API, so a rerun sees an edited title or body.
             const { data: pr } = await github.rest.pulls.get({
@@ -221,9 +219,18 @@ jobs:
               pull_number: context.payload.pull_request.number,
             });
 
+            const base = `https://github.com/victor-software-house/prose-style/releases/download/${process.env.PROSE_STYLE_TAG}`;
             fs.writeFileSync(
-              path.join(dir, '.vale.ini'),
-              `StylesPath = styles\nMinAlertLevel = suggestion\nPackages = ${process.env.PACKAGES}\n`,
+              path.join(dir, '.ctl', 'hakkiri.yaml'),
+              [
+                'level: suggestion',
+                'packages:',
+                `  - url: ${base}/ProseStyle.zip`,
+                `    sha256: ${process.env.PROSE_STYLE_SHA256}`,
+                `  - url: ${base}/PullRequestStyle.zip`,
+                `    sha256: ${process.env.PULL_REQUEST_STYLE_SHA256}`,
+                '',
+              ].join('\n'),
             );
 
             const entities = { amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'", '#x27': "'" };
@@ -277,7 +284,7 @@ jobs:
             };
 
             const files = { 'title.pr-title': 'title', 'body.pr-body': 'body' };
-            // A title cannot hold a link, and by house convention it ends with
+            // A title cannot contain a link, and by house convention it ends with
             // the queue rows it closes, as in `fix: keep a comma (VER-117)`.
             // Those trailing ids read as code; a bare id elsewhere stays an error.
             const subject = pr.title.replace(
@@ -287,36 +294,49 @@ jobs:
             fs.writeFileSync(path.join(dir, 'title.pr-title'), `${await linkify(subject)}\n`);
             fs.writeFileSync(path.join(dir, 'body.pr-body'), `${await linkify((pr.body ?? '').replace(/\r\n/g, '\n'))}\n`);
 
-            const vale = path.join(process.env.RUNNER_TEMP, 'vale');
-            await exec.exec(vale, ['sync'], { cwd: dir });
-            const run = await exec.getExecOutput(vale, ['--output', 'JSON', ...Object.keys(files)], {
-              cwd: dir,
-              ignoreReturnCode: true,
-              silent: true,
-            });
+            const hakkiri = path.join(process.env.RUNNER_TEMP, 'hakkiri');
+            const cacheDir = path.join(process.env.RUNNER_TEMP, 'hakkiri-cache');
+            const run = await exec.getExecOutput(
+              hakkiri,
+              [
+                'check',
+                '--format',
+                'json',
+                '--cache-dir',
+                cacheDir,
+                '--config',
+                path.join(dir, '.ctl', 'hakkiri.yaml'),
+                ...Object.keys(files),
+              ],
+              {
+                cwd: dir,
+                ignoreReturnCode: true,
+                silent: true,
+              },
+            );
             let report;
             try {
               report = JSON.parse(run.stdout || '{}');
             } catch {
               report = null;
             }
-            // A runtime error prints one object with a Code instead of alerts
-            // per file.
-            if (!report || report.Code) {
-              core.setFailed(`Vale did not run: ${report?.Text ?? (run.stderr || run.stdout)}`);
+            const failures = Array.isArray(report?.failures) ? report.failures : [];
+            if (!report || !Array.isArray(report.alerts) || failures.length || ![0, 1].includes(run.exitCode)) {
+              const detail = failures.length
+                ? failures.map((f) => `${f.path ?? f.config ?? 'config'}: ${f.message}`).join('; ')
+                : run.stderr || run.stdout || `exit ${run.exitCode}`;
+              core.setFailed(`hakkiri did not run: ${detail}`);
               return;
             }
 
             const order = { error: 0, warning: 1, suggestion: 2 };
-            const alerts = Object.entries(report)
-              .flatMap(([file, list]) =>
-                list.map((a) => ({
-                  where: files[path.basename(file)] === 'title' ? 'title' : `body line ${a.Line}`,
-                  level: a.Severity,
-                  rule: a.Check,
-                  message: a.Message,
-                })),
-              )
+            const alerts = report.alerts
+              .map((a) => ({
+                where: files[path.basename(a.path)] === 'title' ? 'title' : `body line ${a.line}`,
+                level: a.level,
+                rule: a.rule,
+                message: a.message,
+              }))
               .sort((a, b) => order[a.level] - order[b.level]);
             const count = (level) => alerts.filter((a) => a.level === level).length;
             const errors = count('error');
