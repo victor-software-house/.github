@@ -33,6 +33,8 @@ jobs:
     steps:
       - name: Check the body against the template
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          EXTRA_PATTERNS: ${{ secrets.PR_BODY_BLOCK_PATTERNS }}
         with:
           script: |
             if (context.eventName !== 'pull_request') {
@@ -151,6 +153,23 @@ jobs:
               previous = want.name;
             }
 
+            const extraPatterns = (process.env.EXTRA_PATTERNS || '')
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter(Boolean)
+              .map((pattern) => new RegExp(pattern, 'i'));
+            if (extraPatterns.length) {
+              if (extraPatterns.some((re) => re.test(pr.title ?? ''))) {
+                problems.push('Remove disallowed boilerplate text from the pull request title.');
+              }
+              const rawLines = (pr.body ?? '').split(/\r?\n/);
+              for (let i = 0; i < rawLines.length; i += 1) {
+                if (extraPatterns.some((re) => re.test(rawLines[i]))) {
+                  problems.push(`Remove disallowed boilerplate text from line ${i + 1}.`);
+                }
+              }
+            }
+
             if (problems.length) {
               for (const problem of problems) core.error(problem);
               await core.summary
@@ -160,7 +179,7 @@ jobs:
                 .write();
               core.setFailed(
                 `This pull request body does not follow the template at ${template.url}: ` +
-                  `${problems.length} ${problems.length === 1 ? 'section' : 'sections'} to fix. ${rerun}`,
+                  `${problems.length} ${problems.length === 1 ? 'issue' : 'issues'} to fix. ${rerun}`,
               );
             } else {
               core.info(`The body follows the template at ${template.url}.`);
